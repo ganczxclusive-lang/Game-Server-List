@@ -19,9 +19,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $siteTitle = $_POST['site_title'] ?? 'Game Server List';
 
     try {
-        if (file_exists(__DIR__ . '/vendor/autoload.php')) {
-            require_once __DIR__ . '/vendor/autoload.php';
-        }
+        require_once __DIR__ . '/app/autoload.php';
 
         $pdo = new PDO("mysql:host=$dbHost", $dbUser, $dbPass, [
             PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION

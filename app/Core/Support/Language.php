@@ -10,8 +10,8 @@ namespace App\Core\Support;
  */
 class Language
 {
-    private static string $currentLanguage = 'english';
-    private static string $defaultLanguage = 'english';
+    private static string $currentLanguage = 'russian';
+    private static string $defaultLanguage = 'russian';
     private static array $availableLanguages = [];
     private static array $translations = [];
     private static $languagesPath;

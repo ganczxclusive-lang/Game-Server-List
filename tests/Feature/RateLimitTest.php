@@ -4,7 +4,6 @@ namespace Tests\Feature;
 
 use Tests\TestCase;
 use App\Core\Security\RateLimit;
-use App\Core\Security\FileStorage;
 use App\Core\System\Database;
 
 class RateLimitTest extends TestCase

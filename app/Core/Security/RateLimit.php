@@ -2,40 +2,30 @@
 
 namespace App\Core\Security;
 
-use Stiphle\Throttle\LeakyBucket;
-use Stiphle\Storage\Apcu;
 use Exception;
 
 /**
  * Request rate limiting.
  *
- * Uses Stiphle's LeakyBucket throttler. This implementation relies on APCu for shared
- * counters; without APCu it intentionally fails open (allows requests) but logs the issue.
+ * Native leaky-bucket implementation (replaces the Stiphle package).
+ * Uses APCu for shared counters when available; without APCu it falls back
+ * to the file-based storage and intentionally fails open (allows requests).
  */
 class RateLimit
 {
     private static ?RateLimit $instance = null;
-    private LeakyBucket $throttle;
     private mixed $config;
+    private string $storageDir;
 
     private function __construct()
     {
         $this->config = require __DIR__ . '/../../../config/ratelimit.php';
-        
-        // APCu provides a fast in-memory counter store for single-server deployments.
-        if (extension_loaded('apcu') && apcu_enabled()) {
-            $storage = new Apcu();
-            $this->throttle = new LeakyBucket();
-            $this->throttle->setStorage($storage);
-            
-            $this->logDebug("Rate limiting initialized with APCu storage");
-        } else {
-            // Fall back to local file-based storage
-            $storage = new FileStorage();
-            $this->throttle = new LeakyBucket();
-            $this->throttle->setStorage($storage);
-            
-            $this->logDebug("Rate limiting initialized with FileStorage fallback");
+        $this->storageDir = dirname(__DIR__, 3) . '/storage/framework/rate_limits';
+
+        if (!extension_loaded('apcu') || !apcu_enabled()) {
+            if (!is_dir($this->storageDir)) {
+                @mkdir($this->storageDir, 0755, true);
+            }
         }
     }
 
@@ -45,6 +35,79 @@ class RateLimit
             self::$instance = new self();
         }
         return self::$instance;
+    }
+
+    /**
+     * Leaky bucket: compute how many requests may still pass within the window.
+     * Returns the number of allowed hits (0 when the bucket is full).
+     */
+    private function bucketAllow(string $key, int $limit, int $windowSeconds): bool
+    {
+        $now = microtime(true);
+        $windowMs = $windowSeconds * 1000;
+
+        if (extension_loaded('apcu') && apcu_enabled()) {
+            $success = false;
+            $raw = apcu_fetch($key, $success);
+            $data = $success && is_array($raw) ? $raw : ['count' => 0, 'start' => $now];
+
+            if (($now - $data['start']) * 1000 >= $windowMs) {
+                $data = ['count' => 0, 'start' => $now];
+            }
+
+            if ($data['count'] >= $limit) {
+                apcu_store($key, $data, $windowSeconds + 60);
+                return false;
+            }
+
+            $data['count']++;
+            apcu_store($key, $data, $windowSeconds + 60);
+            return true;
+        }
+
+        $file = $this->storageDir . '/' . sha1($key) . '.data';
+        $handle = fopen($file, 'c+');
+        if (!$handle) {
+            throw new Exception("Unable to open rate limit file: {$file}");
+        }
+
+        try {
+            if (!flock($handle, LOCK_EX)) {
+                throw new Exception("Unable to lock rate limit file: {$file}");
+            }
+
+            $contents = stream_get_contents($handle);
+            $data = is_string($contents) && $contents !== ''
+                ? json_decode($contents, true)
+                : null;
+
+            if (!is_array($data) || !isset($data['count'], $data['start']) || ($now - $data['start']) * 1000 >= $windowMs) {
+                $data = ['count' => 0, 'start' => $now];
+            }
+
+            if ($data['count'] >= $limit) {
+                fseek($handle, 0);
+                ftruncate($handle, 0);
+                fwrite($handle, json_encode($data));
+                fflush($handle);
+                flock($handle, LOCK_UN);
+                fclose($handle);
+                return false;
+            }
+
+            $data['count']++;
+            fseek($handle, 0);
+            ftruncate($handle, 0);
+            fwrite($handle, json_encode($data));
+            fflush($handle);
+            flock($handle, LOCK_UN);
+            fclose($handle);
+            return true;
+        } finally {
+            if (isset($handle) && is_resource($handle)) {
+                @fclose($handle);
+            }
+        }
     }
 
     public function checkRequest($route, $method = 'GET'): bool
@@ -62,27 +125,27 @@ class RateLimit
         }
 
         $rule = $this->findMatchingRule($route);
-        
+
         if (!$rule) {
             $this->logDebug("No matching rule found", ['route' => $route]);
-            return true; 
+            return true;
         }
 
         $key = $this->generateKey($rule, $route);
-        
+
         try {
-            // Check the estimate wait time first to prevent sleeping/usleep freezes on blocked requests
-            $estimate = $this->throttle->getEstimate($key, $rule['limit'], $rule['window'] * 1000);
-            
-            if ($estimate > 0) {
-                $allowed = false;
-                $waitTime = $estimate;
-            } else {
-                // If allowed, record the hit (throttle will return 0 instantly with no sleep)
-                $waitTime = $this->throttle->throttle($key, $rule['limit'], $rule['window'] * 1000);
-                $allowed = true;
+            $waitTime = 0;
+            $allowed = $this->bucketAllow($key, (int)$rule['limit'], (int)$rule['window']);
+
+            if (!$allowed) {
+                $elapsedMs = 0;
+                $data = $this->bucketPeek($key, (int)$rule['window']);
+                if ($data !== null) {
+                    $elapsedMs = (int) round((microtime(true) - $data['start']) * 1000);
+                }
+                $waitTime = max(0, (int)$rule['window'] * 1000 - $elapsedMs);
             }
-            
+
             $this->logDebug("Rate limit check", [
                 'route' => $route,
                 'key' => $key,
@@ -91,16 +154,16 @@ class RateLimit
                 'wait_time_ms' => $waitTime,
                 'allowed' => $allowed
             ]);
-            
+
             if (!$allowed && $this->config['logging']['log_violations']) {
                 $this->logViolation($route, $rule, $key, $waitTime);
             }
 
             return $allowed;
-            
+
         } catch (Exception $e) {
             $this->logError("Rate limiting error: " . $e->getMessage(), [
-                'route' => $route, 
+                'route' => $route,
                 'key' => $key,
                 'exception' => get_class($e)
             ]);
@@ -109,10 +172,32 @@ class RateLimit
         }
     }
 
+    /**
+     * Read the current bucket state without consuming a hit.
+     */
+    private function bucketPeek(string $key, int $windowSeconds): ?array
+    {
+        if (extension_loaded('apcu') && apcu_enabled()) {
+            $success = false;
+            $raw = apcu_fetch($key, $success);
+            return $success && is_array($raw) ? $raw : null;
+        }
+
+        $file = $this->storageDir . '/' . sha1($key) . '.data';
+        if (!is_file($file)) {
+            return null;
+        }
+
+        $contents = file_get_contents($file);
+        $data = is_string($contents) && $contents !== '' ? json_decode($contents, true) : null;
+
+        return is_array($data) && isset($data['start']) ? $data : null;
+    }
+
     private function shouldBypass(): bool
     {
         $bypass = $this->config['bypass'];
-        
+
         // Check IP bypass
         $clientIp = $this->getClientIp();
         if (in_array($clientIp, $bypass['ips'])) {
@@ -133,23 +218,23 @@ class RateLimit
     private function findMatchingRule($route)
     {
         $rules = $this->config['rules'];
-        
+
         // Check specific rules first (excluding 'general')
         foreach ($rules as $ruleName => $rule) {
             if ($ruleName === 'general') continue;
-            
+
             foreach ($rule['routes'] as $pattern) {
                 if ($this->routeMatches($route, $pattern)) {
                     $this->logDebug("Rule matched", [
-                        'rule' => $ruleName, 
-                        'pattern' => $pattern, 
+                        'rule' => $ruleName,
+                        'pattern' => $pattern,
                         'route' => $route
                     ]);
                     return $rule;
                 }
             }
         }
-        
+
         // Fall back to general rule
         $this->logDebug("Using general rule", ['route' => $route]);
         return $rules['general'] ?? null;
@@ -161,12 +246,12 @@ class RateLimit
         if ($pattern === '*') {
             return true;
         }
-        
+
         if (strpos($pattern, '*') !== false) {
             $pattern = str_replace('*', '.*', $pattern);
             return preg_match('#^' . $pattern . '$#', $route);
         }
-        
+
         return $route === $pattern;
     }
 
@@ -174,12 +259,12 @@ class RateLimit
     {
         $keyType = $rule['key_type'];
         $parts = [];
-        
+
         switch ($keyType) {
             case 'ip':
                 $parts[] = 'ip:' . $this->getClientIp();
                 break;
-                
+
             case 'user':
                 if (function_exists('isLoggedIn') && isLoggedIn()) {
                     $user = function_exists('auth') ? auth() : null;
@@ -188,7 +273,7 @@ class RateLimit
                     $parts[] = 'ip:' . $this->getClientIp();
                 }
                 break;
-                
+
             case 'combined':
                 $parts[] = 'ip:' . $this->getClientIp();
                 if (function_exists('isLoggedIn') && isLoggedIn()) {
@@ -197,9 +282,9 @@ class RateLimit
                 }
                 break;
         }
-        
+
         $parts[] = 'route:' . $route;
-        
+
         return implode('|', $parts);
     }
 
@@ -211,7 +296,7 @@ class RateLimit
             'HTTP_CLIENT_IP',
             'REMOTE_ADDR'
         ];
-        
+
         foreach ($headers as $header) {
             if (!empty($_SERVER[$header])) {
                 $ip = $_SERVER[$header];
@@ -223,7 +308,7 @@ class RateLimit
                 }
             }
         }
-        
+
         return $_SERVER['REMOTE_ADDR'] ?? '0.0.0.0';
     }
 
@@ -240,7 +325,7 @@ class RateLimit
 
         $logFile = $this->config['logging']['log_file'];
         $logDir = dirname($logFile);
-        
+
         if (function_exists('ensureDirectoryExists')) {
             ensureDirectoryExists($logDir);
         }
@@ -249,7 +334,7 @@ class RateLimit
             'timestamp' => date('Y-m-d H:i:s'),
             'type' => 'VIOLATION',
             'ip' => $this->getClientIp(),
-            'user_id' => (function_exists('isLoggedIn') && isLoggedIn()) ? 
+            'user_id' => (function_exists('isLoggedIn') && isLoggedIn()) ?
                         (function_exists('auth') ? auth()->id ?? null : null) : null,
             'route' => $route,
             'key' => $key,
@@ -271,13 +356,13 @@ class RateLimit
 
         $logFile = $this->config['logging']['log_file'];
         $logDir = dirname($logFile);
-        
+
         if (function_exists('ensureDirectoryExists')) {
             ensureDirectoryExists($logDir);
         }
 
         $logEntry = [
-            'timestamp' => date('Y-m-d H:i:s'),
+            'timestamp' => time(),
             'type' => 'DEBUG',
             'message' => $message,
             'context' => $context,
@@ -292,7 +377,7 @@ class RateLimit
     {
         $logFile = $this->config['logging']['log_file'];
         $logDir = dirname($logFile);
-        
+
         if (function_exists('ensureDirectoryExists')) {
             ensureDirectoryExists($logDir);
         }
@@ -320,30 +405,18 @@ class RateLimit
         $config = $this->config['responses']['too_many_requests'];
         $retryAfter = $this->getRetryAfter($route);
         $minutes = ceil($retryAfter / 60);
-        
+
         // For regular web requests, use flash message and redirect
         flash('error', $config['message'] . ' Please wait approximately ' . $minutes . ' minute(s) before trying again.');
-        
+
         // Get referer or fallback to home
         $redirectUrl = $_SERVER['HTTP_REFERER'] ?? '/';
-        
+
         // Don't redirect back to the same rate-limited route
         if (strpos($redirectUrl, $route) !== false) {
             $redirectUrl = '/';
         }
-        
+
         redirect($redirectUrl);
-    }
-
-    public function middleware($route, $method = 'GET'): void
-    {
-        if (!$this->checkRequest($route, $method)) {
-            $this->handleRateLimitExceeded($route);
-        }
-    }
-
-    public function setConfig(array $config): void
-    {
-        $this->config = $config;
     }
 }

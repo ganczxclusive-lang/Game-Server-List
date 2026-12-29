@@ -1,5 +1,6 @@
 <?php
 
+use App\Core\Support\Env;
 use App\Core\System\Database;
 use App\Core\System\MigrationRunner;
 
@@ -8,12 +9,8 @@ if (PHP_SAPI !== 'cli') {
     exit(1);
 }
 
-require_once __DIR__ . '/vendor/autoload.php';
-
-if (file_exists(__DIR__ . '/.env')) {
-    $dotenv = Dotenv\Dotenv::createImmutable(__DIR__);
-    $dotenv->safeLoad();
-}
+require_once __DIR__ . '/app/autoload.php';
+Env::load(__DIR__ . '/.env');
 
 Database::connect();
 

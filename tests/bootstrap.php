@@ -1,16 +1,14 @@
 <?php
 
+use App\Core\Support\Env;
 use App\Core\System\Database;
 use App\Core\System\MigrationRunner;
 
-// Load Composer's autoloader
-require_once dirname(__DIR__) . '/vendor/autoload.php';
+// Load the native PSR-4 autoloader
+require_once dirname(__DIR__) . '/app/autoload.php';
 
 // Load environment variables from .env
-if (file_exists(dirname(__DIR__) . '/.env')) {
-    $dotenv = Dotenv\Dotenv::createImmutable(dirname(__DIR__));
-    $dotenv->safeLoad();
-}
+Env::load(dirname(__DIR__) . '/.env');
 
 // Manually load global helper functions
 require_once dirname(__DIR__) . '/app/Core/Support/Helpers.php';

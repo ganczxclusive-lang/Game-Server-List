@@ -4,6 +4,82 @@ namespace App\Core\Support;
 
 class Env
 {
+    private static bool $loaded = false;
+
+    /**
+     * Native .env parser (replaces the phpdotenv package).
+     * Only sets variables that are not already defined (immutable behavior).
+     */
+    public static function load(string $path): void
+    {
+        if (self::$loaded || !is_file($path) || !is_readable($path)) {
+            self::$loaded = true;
+            return;
+        }
+
+        self::$loaded = true;
+
+        $lines = file($path, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+        if ($lines === false) {
+            return;
+        }
+
+        foreach ($lines as $line) {
+            $line = trim($line);
+
+            if ($line === '' || str_starts_with($line, '#')) {
+                continue;
+            }
+
+            $line = ltrim($line, 'export ');
+
+            $separatorPos = strpos($line, '=');
+            if ($separatorPos === false) {
+                continue;
+            }
+
+            $key = trim(substr($line, 0, $separatorPos));
+            $value = trim(substr($line, $separatorPos + 1));
+
+            if ($key === '' || !preg_match('/^[A-Za-z_][A-Za-z0-9_.]*$/', $key)) {
+                continue;
+            }
+
+            $value = self::stripInlineComment($value);
+
+            if (isset($_ENV[$key]) || isset($_SERVER[$key]) || getenv($key) !== false) {
+                continue;
+            }
+
+            $normalized = self::normalizeValue($value);
+            $_ENV[$key] = $normalized;
+            $_SERVER[$key] = $normalized;
+
+            if (is_string($normalized)) {
+                putenv("{$key}={$normalized}");
+            }
+        }
+    }
+
+    private static function stripInlineComment(string $value): string
+    {
+        if ($value !== '' && ($value[0] === '"' || $value[0] === "'")) {
+            $quote = $value[0];
+            $closing = strrpos($value, $quote);
+            if ($closing !== false && $closing > 0) {
+                return substr($value, 0, $closing + 1);
+            }
+            return $value;
+        }
+
+        $hashPos = strpos($value, ' #');
+        if ($hashPos !== false) {
+            $value = trim(substr($value, 0, $hashPos));
+        }
+
+        return $value;
+    }
+
     public static function get(string $key, mixed $default = null): mixed
     {
         $value = null;
